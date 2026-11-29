@@ -3162,8 +3162,6 @@ class RadicalForm extends CMSPlugin implements SubscriberInterface
 						? json_decode($telegramResponse, true)
 						: null;
 
-					curl_close($ch);
-
 					if (!(
 						$telegramResponse !== false
 						&& $telegramStatus >= 200

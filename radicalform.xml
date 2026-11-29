@@ -15,8 +15,8 @@
     <authorUrl>https://radicalmart.ru</authorUrl>
     <copyright>Copyright (C) 2026 Progreccor. All rights reserved.</copyright>
     <license>GNU General Public License version 2 or later;</license>
-    <version>4.2.7</version>
-    <creationDate>2026-11-25</creationDate>
+    <version>4.2.8</version>
+    <creationDate>2026-11-29</creationDate>
     <description>PLG_RADICALFORM_DESC</description>
     <scriptfile>script.php</scriptfile>
     <namespace path="src">Joomla\Plugin\System\RadicalForm</namespace>
@@ -44,7 +44,10 @@
     </media>
 
     <updateservers>
-        <server type="extension" priority="1" name="Radical Form">
+        <server type="extension" priority="1" name="RadicalForm (SovMart)">
+            https://sovmart.ru/updates/84/bb/84bb3dd3-4edb-5a52-8ea4-52993d313b42/joomla-extension/extension.xml
+        </server>
+        <server type="extension" priority="2" name="Radical Form">
             https://hika.su/update/free/plg_radicalform.xml
         </server>
     </updateservers>

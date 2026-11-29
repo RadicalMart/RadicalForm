@@ -208,8 +208,6 @@ class MaxHelper
 		$errno  = curl_errno($ch);
 		$verify = (int) curl_getinfo($ch, CURLINFO_SSL_VERIFYRESULT);
 
-		curl_close($ch);
-
 		if ($result === false)
 		{
 			return [
