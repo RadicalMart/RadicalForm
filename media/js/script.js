@@ -12,7 +12,11 @@ RadicalFormClass = function () {
     var uploadGroups = new WeakMap();
     var fileOperations = new WeakMap();
     var submittingForms = new WeakSet();
-    var uploadControls = "input[type='file'].rf-upload-button, .rf-upload-button-text";
+    var uploadInput = "input[type='file'].rf-upload-button";
+    var uploadButtonText = '.rf-upload-button-text';
+    var uploadControls = uploadInput + ', ' + uploadButtonText;
+    var customUploadWrapper = '.uk-form-custom, [uk-form-custom], [data-uk-form-custom]';
+    var fileRowSelector = '[data-rf-upload-item="file"]';
     this.formToken = '';
     this.formTokenPromise = null;
 
@@ -26,9 +30,109 @@ RadicalFormClass = function () {
     this.refreshUniq();
 
     function releaseUploadGroup(form) {
-        if (!fileOperations.has(form) && !form.querySelector('input[name="needToSendFiles"]')) {
+        if (!fileOperations.has(form) && !getFileMarker(form)) {
             uploadGroups.delete(form);
         }
+    }
+
+    function getFormElements(form, selector) {
+        return Array.from(form.querySelectorAll(selector)).filter(function(element) {
+            return selfClass.closest(element, '.rf-form') === form;
+        });
+    }
+
+    function getFileMarker(form) {
+        return getFormElements(form, 'input[name="needToSendFiles"]')[0];
+    }
+
+    function getUploadControl(form, field) {
+        var labels = Array.from(field.labels || []);
+        var sibling = field.nextElementSibling;
+        var anchor = labels.includes(sibling) ? sibling : field;
+        var wrapper;
+
+        for (var parent = field.parentElement; parent && parent !== form; parent = parent.parentElement) {
+            if (parent.matches('label')) {
+                anchor = parent;
+            } else if (parent.matches(customUploadWrapper) && parent.querySelectorAll(uploadInput).length === 1) {
+                wrapper = parent;
+                anchor = parent;
+            }
+        }
+
+        var text = labels.find(function(label) {
+            return label.matches(uploadButtonText) && !label.contains(field) && selfClass.closest(label, '.rf-form') === form;
+        });
+        if (!text && (wrapper || field.parentElement.querySelectorAll(uploadInput).length === 1)) {
+            var candidates = wrapper ? wrapper.querySelectorAll(uploadButtonText) : field.parentElement.children;
+            text = Array.from(candidates).find(function(control) {
+                return control.matches(uploadButtonText) && !control.contains(field);
+            });
+        }
+
+        if (text && text.parentElement === anchor.parentElement
+            && (anchor.compareDocumentPosition(text) & Node.DOCUMENT_POSITION_FOLLOWING)) {
+            anchor = text;
+        }
+
+        return {anchor: anchor, text: text};
+    }
+
+    function getFileList(form, fieldName, anchor) {
+        var lists = getFormElements(form, '.rf-filenames-list');
+        var list = lists.find(function(list) {
+            return list.dataset.rfFor === fieldName;
+        }) || lists.find(function(list) {
+            return !list.hasAttribute('data-rf-for');
+        });
+
+        if (!list) {
+            list = document.createElement('span');
+            list.className = 'rf-filenames-list';
+            list.dataset.rfFor = fieldName;
+            list.style.display = 'block';
+            list.setAttribute('aria-live', 'polite');
+            anchor.insertAdjacentElement('afterend', list);
+        }
+
+        return list;
+    }
+
+    function createFileListItem(list, type) {
+        var item = document.createElement(list.localName === 'span' ? 'span' : 'div');
+        if (item.localName === 'span') {
+            item.style.display = 'block';
+        }
+        item.dataset.rfUploadItem = type;
+        return item;
+    }
+
+    function appendFileListMessage(list, type, message, classes) {
+        var item = createFileListItem(list, type);
+        if (classes) {
+            item.className = classes.join(' ');
+        }
+        item.innerHTML = message;
+        list.appendChild(item);
+    }
+
+    function clearFileListItems(list, type) {
+        Array.from(list.children).forEach(function(item) {
+            var itemType = item.getAttribute('data-rf-upload-item');
+            if (itemType && (!type || itemType === type)) {
+                item.remove();
+            }
+        });
+    }
+
+    function hasFileListText(list) {
+        var walker = document.createTreeWalker(list, NodeFilter.SHOW_TEXT);
+        for (var node = walker.nextNode(); node; node = walker.nextNode()) {
+            if (node.textContent.trim() && selfClass.closest(node.parentElement, '.rf-filenames-list') === list) {
+                return true;
+            }
+        }
+        return false;
     }
 
     function disableControls(form, selector) {
@@ -349,8 +453,8 @@ RadicalFormClass = function () {
             });
         });
 
-        this.on(container, ".rf-form .rf-button-delete", 'click', function (target) {
-            var row = selfClass.closest(target.target, "div[data-name]");
+        this.on(container, ".rf-form .rf-button-delete", 'click', function () {
+            var row = selfClass.closest(this, fileRowSelector);
             var form = row && selfClass.closest(row, ".rf-form");
             var name = row && row.querySelector("span");
             var operation = form && fileOperations.get(form);
@@ -377,8 +481,8 @@ RadicalFormClass = function () {
                 }
 
                 row.remove();
-                if (!form.querySelector('div[data-name] .rf-button-delete')) {
-                    var needsFiles = form.querySelector('input[type="hidden"][name="needToSendFiles"]');
+                if (!getFormElements(form, fileRowSelector).length) {
+                    var needsFiles = getFileMarker(form);
                     if (needsFiles) {
                         needsFiles.remove();
                     }
@@ -475,7 +579,7 @@ RadicalFormClass = function () {
             el.addEventListener('click', selfClass.formSend);
         });
 
-        [].forEach.call(container.querySelectorAll("input[type='file'].rf-upload-button"), function (el) {
+        [].forEach.call(container.querySelectorAll(uploadInput), function (el) {
             el.addEventListener('change', selfClass.fileSend);
         });
     };
@@ -610,6 +714,9 @@ RadicalFormClass = function () {
 
             for (var i = 0; i < elements.length; i++) {
                 field = elements[i];
+                if (field.name === 'needToSendFiles' && selfClass.closest(field, '.rf-form') !== form) {
+                    continue;
+                }
                 switch (field.type){
                     case "select-one":
                     case "select-multiple":
@@ -713,11 +820,12 @@ RadicalFormClass = function () {
                     }
                     if (response.success) {
                         if (response.data[0][0]==="ok") {
-                            if (form.querySelector(".rf-filenames-list")) {
-                                form.querySelector(".rf-filenames-list").innerHTML="";
-                            }
-                            if (form.querySelector("input[name=needToSendFiles]")) {
-                                form.querySelector("input[name=needToSendFiles]").remove();
+                            getFormElements(form, '.rf-filenames-list').forEach(function(list) {
+                                clearFileListItems(list);
+                            });
+                            var needsFiles = getFileMarker(form);
+                            if (needsFiles) {
+                                needsFiles.remove();
                             }
                             releaseUploadGroup(form);
                             selfClass.refreshUniq();
@@ -855,11 +963,7 @@ RadicalFormClass = function () {
             return;
         }
 
-        var textForUploadButton = this.parentNode.querySelector('.rf-upload-button-text'),
-            previousTextForUploadButton = textForUploadButton ? textForUploadButton.innerHTML : "",
-            disableUploadText = textForUploadButton && 'disabled' in textForUploadButton && !textForUploadButton.disabled,
-            rf_filenames_list = form.querySelector('.rf-filenames-list') || document.createElement('div'),
-            buttonPressed = this,
+        var buttonPressed = this,
             files = Array.from(this.files),
             rfDelete="<svg aria-hidden=\"true\" focusable=\"false\" height=\"16\" viewBox=\"0 0 512 512\" width=\"16\" xmlns=\"http://www.w3.org/2000/svg\"><path d=\"M256 0C114.836 0 0 114.836 0 256s114.836 256 256 256 256-114.836 256-256S397.164 0 256 0zm0 0\" fill=\"" + RadicalForm.DeleteBackground + "\"/><path d=\"M350.273 320.105c8.34 8.344 8.34 21.825 0 30.168a21.275 21.275 0 01-15.086 6.25c-5.46 0-10.921-2.09-15.082-6.25L256 286.164l-64.105 64.11a21.273 21.273 0 01-15.083 6.25 21.275 21.275 0 01-15.085-6.25c-8.34-8.344-8.34-21.825 0-30.169L225.836 256l-64.11-64.105c-8.34-8.344-8.34-21.825 0-30.168 8.344-8.34 21.825-8.34 30.169 0L256 225.836l64.105-64.11c8.344-8.34 21.825-8.34 30.168 0 8.34 8.344 8.34 21.825 0 30.169L286.164 256zm0 0\" fill=\""  +RadicalForm.DeleteColor + "\"/></svg>";
 
@@ -875,10 +979,15 @@ RadicalFormClass = function () {
             return;
         }
 
+        var uploadControl = getUploadControl(form, this),
+            textForUploadButton = uploadControl.text,
+            previousTextForUploadButton = textForUploadButton ? textForUploadButton.innerHTML : "",
+            disableUploadText = textForUploadButton && 'disabled' in textForUploadButton && !textForUploadButton.disabled,
+            list = getFileList(form, this.name, uploadControl.anchor);
+
+        clearFileListItems(list, 'error');
         if (RadicalForm.UploadEnabled != 1) {
-            if (form.querySelector('.rf-filenames-list')) {
-                rf_filenames_list.innerHTML = "<div class='" + selfClass.error_file_classes.join(' ') + "'>" + RadicalForm.UploadDisabled + "</div>";
-            }
+            appendFileListMessage(list, 'error', RadicalForm.UploadDisabled, selfClass.error_file_classes);
             buttonPressed.value = "";
             return;
         }
@@ -890,17 +999,45 @@ RadicalFormClass = function () {
         }
         var finishFileOperation = beginFileOperation(form, 'upload');
 
-        var clearFileError = function() {
-            var el=rf_filenames_list.querySelector("." + selfClass.error_file_classes.join('.'));
-
-            while (el) {
-                el.parentNode.removeChild(el);
-                el=rf_filenames_list.querySelector("." + selfClass.error_file_classes.join('.'));
+        var showUploadedFile = function(uploadedFile) {
+            if (!getFileMarker(form)) {
+                form.insertAdjacentHTML('beforeend', '<input type="hidden" name="needToSendFiles" value="1" />');
             }
-        };
 
-        var showFileSizeError = function() {
-            rf_filenames_list.insertAdjacentHTML('beforeend',"<div class='" + selfClass.error_file_classes.join(' ') + "'>" + RadicalForm.ErrorMax + "</div>"); // size is more than limit
+            var existingRow = getFormElements(form, fileRowSelector).find(function(row) {
+                var name = row.querySelector('span');
+                return row.dataset.name === uploadedFile.key && name && name.textContent === uploadedFile.name;
+            });
+            if (existingRow && existingRow.parentElement === list) {
+                return;
+            }
+
+            if (!list.hasAttribute('data-rf-for') && !hasFileListText(list)) {
+                appendFileListMessage(list, 'heading', RadicalForm.thisFilesWillBeSend);
+            }
+
+            var row = existingRow;
+            if (!row || (row.localName === 'span') !== (list.localName === 'span')) {
+                row = createFileListItem(list, 'file');
+                row.dataset.name = uploadedFile.key;
+                if (existingRow) {
+                    row.append(...existingRow.childNodes);
+                    existingRow.remove();
+                } else {
+                    var name = document.createElement('span');
+                    var deleteButton = document.createElement('button');
+                    name.textContent = uploadedFile.name;
+                    deleteButton.type = 'button';
+                    deleteButton.className = 'rf-button-delete';
+                    deleteButton.disabled = true;
+                    deleteButton.setAttribute('aria-label', RadicalForm.DeleteFile + ': ' + uploadedFile.name);
+                    deleteButton.setAttribute('style', 'border:0;padding:0;background:none;line-height:0;vertical-align:middle');
+                    deleteButton.innerHTML = rfDelete;
+                    fileOperations.get(form).controls.push(deleteButton);
+                    row.append(name, '\u00a0', deleteButton);
+                }
+            }
+            list.appendChild(row);
         };
 
         var uploadFile = function(file, done) {
@@ -938,46 +1075,18 @@ RadicalFormClass = function () {
                                 + '\n' + e.message
                                 + (request.responseText ? '\n' + request.responseText : '')
                             );
-                            rf_filenames_list.insertAdjacentHTML('beforeend', "<div class='" + selfClass.error_file_classes.join(' ') + "'>Unknown Error. See Console.</div>");
-                            response = false;
+                            appendFileListMessage(list, 'error', 'Unknown Error. See Console.', selfClass.error_file_classes);
                             return;
                         }
                         if (response.success) {
                             if (typeof uploadedFile.error === 'string') {
-                                rf_filenames_list.insertAdjacentHTML('beforeend', "<div class='" + selfClass.error_file_classes.join(' ') + "'>" + uploadedFile.error + "</div>");
+                                appendFileListMessage(list, 'error', uploadedFile.error, selfClass.error_file_classes);
                             } else {
-                                if (rf_filenames_list.textContent.trim() === "") {
-                                    rf_filenames_list.insertAdjacentHTML('beforeend', "<div>" + RadicalForm.thisFilesWillBeSend + "</div>");
-                                }
-                                if(!form.querySelector("input[name=needToSendFiles]")) {
-                                    form.insertAdjacentHTML('beforeend', '<input type="hidden" name="needToSendFiles" value="1" />');
-                                }
-                                var existingRow = Array.from(rf_filenames_list.querySelectorAll('div[data-name]')).some(function(row) {
-                                    var name = row.querySelector('span');
-                                    return row.dataset.name === uploadedFile.key && name && name.textContent === uploadedFile.name;
-                                });
-                                if (!existingRow) {
-                                    var row = document.createElement('div');
-                                    var name = document.createElement('span');
-                                    var deleteButton = document.createElement('button');
-                                    row.dataset.name = uploadedFile.key;
-                                    name.textContent = uploadedFile.name;
-                                    row.appendChild(name);
-                                    deleteButton.type = 'button';
-                                    deleteButton.className = 'rf-button-delete';
-                                    deleteButton.disabled = true;
-                                    deleteButton.setAttribute('aria-label', RadicalForm.DeleteFile + ': ' + uploadedFile.name);
-                                    deleteButton.setAttribute('style', 'border:0;padding:0;background:none;line-height:0;vertical-align:middle');
-                                    deleteButton.innerHTML = rfDelete;
-                                    fileOperations.get(form).controls.push(deleteButton);
-                                    row.appendChild(document.createTextNode('\u00a0'));
-                                    row.appendChild(deleteButton);
-                                    rf_filenames_list.appendChild(row);
-                                }
+                                showUploadedFile(uploadedFile);
                             }
 
                         } else {
-                            rf_filenames_list.insertAdjacentHTML('beforeend', "<div>" + response.message + "</div>");
+                            appendFileListMessage(list, 'error', response.message);
                         }
                     } else if (this.readyState === 4 && this.status !== 200) {
                         try {
@@ -999,7 +1108,7 @@ RadicalFormClass = function () {
                 request.send(formData);
 
             } else {
-                showFileSizeError();
+                appendFileListMessage(list, 'error', RadicalForm.ErrorMax, selfClass.error_file_classes);
                 done();
             }
         };
@@ -1039,7 +1148,6 @@ RadicalFormClass = function () {
             textForUploadButton.disabled = true;
         }
 
-        clearFileError();
         uploadFiles(0);
 
     };
