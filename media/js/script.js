@@ -17,6 +17,8 @@ RadicalFormClass = function () {
     var uploadControls = uploadInput + ', ' + uploadButtonText;
     var customUploadWrapper = '.uk-form-custom, [uk-form-custom], [data-uk-form-custom]';
     var fileRowSelector = '[data-rf-upload-item="file"]';
+    var satisfiedNativeRequirements = new WeakSet();
+    var requiredFileErrors = new WeakMap();
     this.formToken = '';
     this.formTokenPromise = null;
 
@@ -107,6 +109,80 @@ RadicalFormClass = function () {
         return item;
     }
 
+    function setRequiredFileError(form, field, missing) {
+        var message = requiredFileErrors.get(field);
+        if (missing && !message) {
+            message = document.createElement('span');
+            message.classList.add('rf-required-file-error', ...selfClass.error_file_classes);
+            message.setAttribute('role', 'alert');
+            message.style.display = 'block';
+            getUploadControl(form, field).anchor.insertAdjacentElement('afterend', message);
+            message.textContent = RadicalForm.RequiredFile;
+            requiredFileErrors.set(field, message);
+        } else if (!missing && message) {
+            message.remove();
+            requiredFileErrors.delete(field);
+            field.classList.remove(...selfClass.danger_classes);
+        }
+    }
+
+    function showNativeRequiredFileError() {
+        var form = selfClass.closest(this, '.rf-form');
+        if (form && this.validity.valueMissing) {
+            setRequiredFileError(form, this, true);
+        }
+    }
+
+    function syncFileRequirements(form) {
+        var uploadedNames = new Set(getFormElements(form, fileRowSelector).map(function(row) {
+            return row.dataset.rfUploadField;
+        }));
+
+        getFormElements(form, uploadInput).forEach(function(field) {
+            if (uploadedNames.has(field.name)) {
+                // The AJAX uploader clears the native file picker after each selection.
+                if (field.required) {
+                    satisfiedNativeRequirements.add(field);
+                    field.required = false;
+                }
+                setRequiredFileError(form, field, false);
+            } else if (satisfiedNativeRequirements.delete(field)) {
+                field.required = true;
+            }
+        });
+        return uploadedNames;
+    }
+
+    function validateFields(container, form) {
+        var uploadedNames = form ? syncFileRequirements(form) : new Set();
+        var invalidFields = Array.from(container.querySelectorAll('[name]')).filter(function(field) {
+            var isUpload = field.matches(uploadInput);
+            if (typeof field.checkValidity !== 'function' || (isUpload && selfClass.closest(field, '.rf-form') !== form)) {
+                return false;
+            }
+            field.classList.remove(...selfClass.danger_classes);
+            var requiredClass = field.classList.contains('required');
+            if (form && isUpload) {
+                var missing = (field.required || requiredClass) && !field.matches(':disabled') && !uploadedNames.has(field.name);
+                setRequiredFileError(form, field, missing);
+                var valid = field.checkValidity();
+                return missing || !valid;
+            }
+            return (requiredClass && (field.value.trim() === '' || (field.type === 'checkbox' && !field.checked)))
+                || !field.checkValidity();
+        });
+
+        RadicalForm.FormFields = invalidFields;
+        setTimeout(function() {
+            invalidFields.forEach(function(field) {
+                if (!field.matches(uploadInput) || requiredFileErrors.has(field) || !field.validity.valid) {
+                    field.classList.add(...selfClass.danger_classes);
+                }
+            });
+        }, 70);
+        return invalidFields.length === 0;
+    }
+
     function appendFileListMessage(list, type, message, classes) {
         var item = createFileListItem(list, type);
         if (classes) {
@@ -175,8 +251,8 @@ RadicalFormClass = function () {
      *
      * @type {array}
      */
-    this.danger_classes = RadicalForm.DangerClass.trim().split(/\s+/);
-    this.error_file_classes = RadicalForm.ErrorFile.trim().split(/\s+/);
+    this.danger_classes = RadicalForm.DangerClass.trim().split(/\s+/).filter(Boolean);
+    this.error_file_classes = RadicalForm.ErrorFile.trim().split(/\s+/).filter(Boolean);
 
     this.runRfCall = function(number, rfMessage, here) {
         var rfCallName = 'rfCall_' + number;
@@ -441,17 +517,14 @@ RadicalFormClass = function () {
         });
         request1.send(AjaxFormDataforToken);
 
-        this.on(container, ".rf-form ." + selfClass.danger_classes.join('.'), 'keypress', function (target, e) {
-            selfClass.danger_classes.forEach(function (item) {
-                target.target.classList.remove(item);
-            });
-        });
-
-        this.on(container, ".rf-form ." + selfClass.danger_classes.join('.'), 'change', function (target, e) {
-            selfClass.danger_classes.forEach(function (item) {
-                target.target.classList.remove(item);
-            });
-        });
+        if (selfClass.danger_classes.length) {
+            var invalidFieldSelector = ".rf-form ." + selfClass.danger_classes.join('.');
+            var clearInvalidClasses = function(event) {
+                event.target.classList.remove(...selfClass.danger_classes);
+            };
+            this.on(container, invalidFieldSelector, 'keypress', clearInvalidClasses);
+            this.on(container, invalidFieldSelector, 'change', clearInvalidClasses);
+        }
 
         this.on(container, ".rf-form .rf-button-delete", 'click', function () {
             var row = selfClass.closest(this, fileRowSelector);
@@ -481,6 +554,7 @@ RadicalFormClass = function () {
                 }
 
                 row.remove();
+                syncFileRequirements(form);
                 if (!getFormElements(form, fileRowSelector).length) {
                     var needsFiles = getFileMarker(form);
                     if (needsFiles) {
@@ -502,6 +576,18 @@ RadicalFormClass = function () {
         this.on(container, '.rf-form', 'submit', function(event) {
             if (fileOperations.has(this) || submittingForms.has(this)) {
                 event.preventDefault();
+                return;
+            }
+
+            if (event.defaultPrevented || event.target !== this || !this.matches('form') || event.submitter) {
+                return;
+            }
+
+            var sendButton = getFormElements(this, '.rf-button-send[type="button"]:enabled').find(function(button) {
+                return button.form === event.target;
+            });
+            if (sendButton) {
+                selfClass.formSend.call(sendButton, event);
             }
         });
 
@@ -581,6 +667,7 @@ RadicalFormClass = function () {
 
         [].forEach.call(container.querySelectorAll(uploadInput), function (el) {
             el.addEventListener('change', selfClass.fileSend);
+            el.addEventListener('invalid', showNativeRequiredFileError);
         });
     };
 
@@ -616,7 +703,9 @@ RadicalFormClass = function () {
         }
 
         var numberOfInputsWithNames=form.querySelectorAll('input[name], select[name], textarea[name]').length - form.querySelectorAll('input[type="file"]').length;
-        if (numberOfInputsWithNames < 2) {
+        if (numberOfInputsWithNames < 2 && !getFormElements(form, uploadInput + ':enabled').some(function(field) {
+            return field.name && (field.required || field.classList.contains('required'));
+        })) {
             alert("There is no input tags in your form with 'name' attribute!\r\n Please add 'name' attribute to your input tags!");
             needReturn = true;
         }
@@ -626,29 +715,9 @@ RadicalFormClass = function () {
         }
 
 
-        RadicalForm.FormFields = [];
-        [].forEach.call(form.querySelectorAll("[name]"), function (el) {
-           // remove danger classes so they can animated later
-            selfClass.danger_classes.forEach(function (item) {
-                el.classList.remove(item);
-            });
-            // let's see the fields of form to check for validity and required
-            if ((el.classList.contains('required') && el.value.trim() === "") ||
-                (el.classList.contains('required') && (!el.checked) && (el.type === "checkbox")) ||
-                (!el.checkValidity())) {
-                RadicalForm.FormFields.push(el);
-                needReturn = true;
-            }
-        });
-
-
-        setTimeout(function () {
-            for (var i = 0; i < RadicalForm.FormFields.length; i++) {
-                selfClass.danger_classes.forEach(function (item) {
-                    RadicalForm.FormFields[i].classList.add(item);
-                })
-            }
-        }, 70);
+        if (!validateFields(form, form)) {
+            needReturn = true;
+        }
 
         if (fileOperations.has(form) || submittingForms.has(form)) {
             return;
@@ -823,6 +892,7 @@ RadicalFormClass = function () {
                             getFormElements(form, '.rf-filenames-list').forEach(function(list) {
                                 clearFileListItems(list);
                             });
+                            syncFileRequirements(form);
                             var needsFiles = getFileMarker(form);
                             if (needsFiles) {
                                 needsFiles.remove();
@@ -1009,6 +1079,8 @@ RadicalFormClass = function () {
                 return row.dataset.name === uploadedFile.key && name && name.textContent === uploadedFile.name;
             });
             if (existingRow && existingRow.parentElement === list) {
+                existingRow.dataset.rfUploadField = buttonPressed.name;
+                syncFileRequirements(form);
                 return;
             }
 
@@ -1037,7 +1109,9 @@ RadicalFormClass = function () {
                     row.append(name, '\u00a0', deleteButton);
                 }
             }
+            row.dataset.rfUploadField = buttonPressed.name;
             list.appendChild(row);
+            syncFileRequirements(form);
         };
 
         var uploadFile = function(file, done) {
@@ -1238,6 +1312,10 @@ RadicalFormClass = function () {
         // el - это текущая кнопка "далее"
 
         var step = selfClass.closest(el,targetStep); // это путь текущему фрейму шага, который все обрамляет
+        var form = selfClass.closest(el, '.rf-form');
+        if (!previous && fileOperations.has(form)) {
+            return;
+        }
         var needReturn = false; // признак нарушения заполненности полей
         var elementsArray = document.querySelectorAll(targetStep + " .rf-next"); // список всех кнопок квиза
         var currentButtonNext = step.querySelector(".rf-next"); // ищем текущую кнопку Next, так как при нажатии на Previous мы должны работать с кнопками Next
@@ -1267,28 +1345,7 @@ RadicalFormClass = function () {
             elementForClone.parentNode.replaceChild(elementCloned, elementForClone);
             nextStep = previousStep;
         } else {
-            RadicalForm.FormFields = [];
-            [].forEach.call(step.querySelectorAll("[name]"), function (el) {
-                // remove danger classes so they can be animated later
-                selfClass.danger_classes.forEach(function (item) {
-                    el.classList.remove(item);
-                });
-                // let's see the fields of form to check for validity and required
-                if ((el.classList.contains('required') && el.value.trim() === "") ||
-                    (el.classList.contains('required') && (!el.checked) && (el.type === "checkbox")) ||
-                    (!el.checkValidity())) {
-                    RadicalForm.FormFields.push(el);
-                    needReturn = true;
-                }
-            });
-
-            setTimeout(function () {
-                for (var i = 0; i < RadicalForm.FormFields.length; i++) {
-                    selfClass.danger_classes.forEach(function (item) {
-                        RadicalForm.FormFields[i].classList.add(item);
-                    })
-                }
-            }, 70);
+            needReturn = !validateFields(step, form);
         }
 
         if (!needReturn) {

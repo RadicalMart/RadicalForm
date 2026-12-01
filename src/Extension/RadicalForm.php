@@ -1596,6 +1596,7 @@ class RadicalForm extends CMSPlugin implements SubscriberInterface
 				'ErrorFile'           => $this->params->get('errorfile'),
 				'thisFilesWillBeSend' => Text::_('PLG_RADICALFORM_THIS_FILES_WILL_BE_SEND'),
 				'UploadDisabled'      => Text::_('PLG_RADICALFORM_UPLOAD_DISABLED'),
+                'RequiredFile'        => Text::_('PLG_RADICALFORM_REQUIRED_FILE'),
 				'UploadEnabled'       => $this->params->get('uploadenabled', 0),
 				'waitingForUpload'    => $this->params->get('waitingupload'),
 				'WaitMessage'         => $this->params->get('rfWaitMessage'),

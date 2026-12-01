@@ -15,8 +15,8 @@
     <authorUrl>https://radicalmart.ru</authorUrl>
     <copyright>Copyright (C) 2026 Progreccor. All rights reserved.</copyright>
     <license>GNU General Public License version 2 or later;</license>
-    <version>4.2.9</version>
-    <creationDate>2026-11-30</creationDate>
+    <version>4.2.10</version>
+    <creationDate>2026-12-01</creationDate>
     <description>PLG_RADICALFORM_DESC</description>
     <scriptfile>script.php</scriptfile>
     <namespace path="src">Joomla\Plugin\System\RadicalForm</namespace>
