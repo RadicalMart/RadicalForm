@@ -952,7 +952,7 @@ RadicalFormClass = function () {
                             }
 
                         } else {
-                            message = 'Error! ' + response.data[0];
+                            message = String(response.data[0]);
                             try {
                                 rfCall_9(message, buttonPressed);
                             } catch (e) {

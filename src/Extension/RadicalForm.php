@@ -2799,6 +2799,9 @@ class RadicalForm extends CMSPlugin implements SubscriberInterface
         $params->set('uploaddir', $uploadDirectory ?? '');
 		$params->set('rfLatestNumber', $latestNumber);
 
+        $chatEnabled = (string) $this->params->get('jivosite', '0') === '1'
+            || (string) $this->params->get('verbox', '0') === '1';
+        $chatRedactions = [];
         $attachmentParts = [];
         $fileDelimiter = (string) $this->params->get('delimiter', '<br />');
 
@@ -2838,6 +2841,11 @@ class RadicalForm extends CMSPlugin implements SubscriberInterface
                     }
 
                     $link = "$downloadBase/$uploadGroup/$folder/$name?sig=$signature";
+                    if ($chatEnabled)
+                    {
+                        $chatRedactions[$link] = '';
+                    }
+
                     $attachmentParts[$folder] ??= isset($input[$folder]) ? [FormMessage::text($input[$folder])] : [];
                     $attachmentParts[$folder][] = $link;
                     $input[$folder] = implode($fileDelimiter, $attachmentParts[$folder]);
@@ -2952,7 +2960,7 @@ class RadicalForm extends CMSPlugin implements SubscriberInterface
 
         $messageTitle = $this->params->get('insertformid') ? $formID : $subject;
         $telegram = '<b>' . FormMessage::escape($messageTitle) . '</b><br /><br />';
-        $textOutput = FormMessage::plain($messageTitle) . " \r\n \r\n";
+        $textOutput = $chatEnabled ? FormMessage::plain($messageTitle) . " \r\n \r\n" : '';
         $glue = (string) $this->params->get('glue', '');
 
 		foreach ($input as $key => $record)
@@ -2978,8 +2986,17 @@ class RadicalForm extends CMSPlugin implements SubscriberInterface
             $mainbody .= '<p>' . $escapedLabel . ': <strong>' . $emailValue . '</strong></p>';
             $telegramValue = FormMessage::format($values, $separator, FormMessage::MESSENGER, !$isAttachmentField);
             $telegram .= $escapedLabel . ': <b>' . $telegramValue . '</b><br />';
-            $textOutput .= FormMessage::plain($label . ': ')
-                . FormMessage::format($values, $separator, FormMessage::PLAIN, !$isAttachmentField) . " \r\n";
+
+            if ($chatEnabled)
+            {
+                // A text field may share its name with an upload. Keep its value from before links were added.
+                $chatValue = $isAttachmentField ? ($subjectInput[$key] ?? '') : $record;
+                if ($chatValue !== '')
+                {
+                    $textOutput .= FormMessage::plain($label . ': ')
+                        . FormMessage::format($chatValue, $glue, FormMessage::PLAIN) . " \r\n";
+                }
+            }
 		}
 
 		$header = "";
@@ -3289,7 +3306,13 @@ class RadicalForm extends CMSPlugin implements SubscriberInterface
 
 		Log::add(json_encode($emailLogInput), $messageLogLevel, 'plg_system_radicalform');
 
-		$this->setResponse(['ok', $textOutput]);
+        // A hook may have copied a signed link into another field or the form title.
+        if ($chatRedactions !== [])
+        {
+            $textOutput = strtr($textOutput, $chatRedactions);
+        }
+
+        $this->setResponse(['ok', $textOutput]);
 
 		return false;
 	}
