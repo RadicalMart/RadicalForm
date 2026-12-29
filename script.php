@@ -19,6 +19,7 @@ use Joomla\CMS\Language\Text;
 use Joomla\CMS\Log\Log;
 use Joomla\CMS\Version;
 use Joomla\Database\DatabaseDriver;
+use Joomla\Database\ParameterType;
 use Joomla\DI\Container;
 use Joomla\DI\ServiceProviderInterface;
 use Joomla\Filesystem\File;
@@ -46,6 +47,13 @@ return new class () implements ServiceProviderInterface {
 			 * @since  __DEPLOY_VERSION__
 			 */
 			protected DatabaseDriver $db;
+
+            private const LEGACY_UPDATE_SITE_URLS = [
+                'https://hika.su/update/free/radicalform.xml',
+                'https://hika.su/update/free/plg_radicalform.xml',
+            ];
+
+            private bool $repairingInstallation = false;
 
 			/**
 			 * Minimum Joomla version required to install the extension.
@@ -140,6 +148,9 @@ return new class () implements ServiceProviderInterface {
 					return false;
 				}
 
+                // Joomla can use the install route to repair an existing plugin with missing files.
+                $this->repairingInstallation = $type === 'install' && $this->findExtensionId($adapter) !== 0;
+
 				return true;
 			}
 
@@ -179,8 +190,185 @@ return new class () implements ServiceProviderInterface {
 					$this->prepareSettings($type);
 				}
 
+                if ($type === 'update' || ($type === 'install' && $this->repairingInstallation))
+                {
+                    try
+                    {
+                        $this->migrateUpdateSites($adapter);
+                    }
+                    catch (Throwable)
+                    {
+                        // Prevent Joomla from reusing a legacy site after rollback.
+                        $manifest = $installer->getManifest();
+                        unset($manifest->updateservers);
+                        $adapter->loadLanguage($installer->getPath('source'));
+                        Factory::getApplication()->enqueueMessage(
+                            Text::_('PLG_RADICALFORM_UPDATE_SITE_MIGRATION_FAILED'),
+                            'warning'
+                        );
+                    }
+                }
+
 				return true;
 			}
+
+            private function findExtensionId(InstallerAdapter $adapter, bool $lock = false): int
+            {
+                $db = $this->db;
+                $query = $db->createQuery()
+                    ->select($db->quoteName('extension_id'))
+                    ->from($db->quoteName('#__extensions'))
+                    ->where([
+                        $db->quoteName('type') . ' = ' . $db->quote('plugin'),
+                        $db->quoteName('element') . ' = ' . $db->quote($adapter->getElement()),
+                        $db->quoteName('folder') . ' = ' . $db->quote((string) $adapter->getManifest()['group']),
+                        $db->quoteName('client_id') . ' = 0',
+                    ]);
+
+                return (int) $db->setQuery($lock ? $query . ' FOR UPDATE' : $query)->loadResult();
+            }
+
+            private function migrateUpdateSites(InstallerAdapter $adapter): void
+            {
+                $db = $this->db;
+                $db->transactionStart(true);
+
+                try
+                {
+                    $extensionId = $this->findExtensionId($adapter, true);
+                    $servers = $adapter->getManifest()->updateservers->server;
+                    if (!$extensionId || count($servers) !== 1 || trim((string) $servers[0]) === '')
+                    {
+                        throw new RuntimeException('Missing RadicalForm extension or update site.');
+                    }
+
+                    $legacySites = $this->findLegacyUpdateSites($extensionId);
+                    $hasEnabledLegacySite = (bool) array_filter(array_column($legacySites, 'enabled_link'));
+
+                    // Joomla may otherwise change the URL of a shared site after postflight.
+                    $this->linkUpdateSite($servers[0], $extensionId, $hasEnabledLegacySite);
+                    $this->removeLegacyUpdateSites($extensionId, array_keys($legacySites));
+                    $db->transactionCommit(true);
+                }
+                catch (Throwable $exception)
+                {
+                    $db->transactionRollback(true);
+
+                    throw $exception;
+                }
+            }
+
+            private function linkUpdateSite(SimpleXMLElement $server, int $extensionId, bool $enableExisting): void
+            {
+                $db = $this->db;
+                $location = trim((string) $server);
+                $query = $db->createQuery()
+                    ->select($db->quoteName(['update_site_id', 'enabled', 'location']))
+                    ->from($db->quoteName('#__update_sites'))
+                    ->where($db->quoteName('location') . ' = :location')
+                    ->bind(':location', $location);
+                $site = $db->setQuery($query)->loadObject();
+
+                if (!$site)
+                {
+                    $site = (object) [
+                        'name'     => (string) $server['name'],
+                        'type'     => (string) $server['type'],
+                        'location' => $location,
+                        'enabled'  => 1,
+                    ];
+                    $db->insertObject('#__update_sites', $site, 'update_site_id');
+                }
+                elseif ($site->location !== $location)
+                {
+                    throw new RuntimeException('The update site URL differs in case.');
+                }
+                elseif ($enableExisting && (int) $site->enabled !== 1)
+                {
+                    $site->enabled = 1;
+                    $site->last_check_timestamp = 0;
+                    $db->updateObject('#__update_sites', $site, 'update_site_id');
+                }
+
+                $siteId = (int) ($site->update_site_id ?? 0);
+                if (!$siteId)
+                {
+                    throw new RuntimeException('The SovMart update site ID was not found.');
+                }
+
+                $query = $db->createQuery()
+                    ->select($db->quoteName('update_site_id'))
+                    ->from($db->quoteName('#__update_sites_extensions'))
+                    ->where($db->quoteName('update_site_id') . ' = :siteId')
+                    ->where($db->quoteName('extension_id') . ' = :extensionId')
+                    ->bind(':siteId', $siteId, ParameterType::INTEGER)
+                    ->bind(':extensionId', $extensionId, ParameterType::INTEGER);
+
+                if (!$db->setQuery($query)->loadResult())
+                {
+                    $link = (object) ['update_site_id' => $siteId, 'extension_id' => $extensionId];
+                    $db->insertObject('#__update_sites_extensions', $link);
+                }
+            }
+
+            private function findLegacyUpdateSites(int $extensionId): array
+            {
+                $db = $this->db;
+                $query = $db->createQuery()
+                    ->select($db->quoteName(['site.update_site_id', 'site.location']))
+                    ->select($db->quoteName('link.extension_id', 'enabled_link'))
+                    ->from($db->quoteName('#__update_sites', 'site'))
+                    ->leftJoin(
+                        $db->quoteName('#__update_sites_extensions', 'link'),
+                        $db->quoteName('link.update_site_id') . ' = ' . $db->quoteName('site.update_site_id')
+                        . ' AND ' . $db->quoteName('link.extension_id') . ' = :extensionId'
+                        . ' AND ' . $db->quoteName('site.enabled') . ' = 1'
+                    )
+                    ->whereIn($db->quoteName('site.location'), self::LEGACY_UPDATE_SITE_URLS, ParameterType::STRING)
+                    ->bind(':extensionId', $extensionId, ParameterType::INTEGER);
+
+                // URL paths are case-sensitive even when the database collation isn't.
+                return array_filter(
+                    $db->setQuery($query)->loadAssocList('update_site_id'),
+                    static fn(array $site): bool => in_array($site['location'], self::LEGACY_UPDATE_SITE_URLS, true)
+                );
+            }
+
+            private function removeLegacyUpdateSites(int $extensionId, array $siteIds): void
+            {
+                if (!$siteIds)
+                {
+                    return;
+                }
+
+                $db = $this->db;
+                $siteIdColumn = $db->quoteName('update_site_id');
+                $extensionIdColumn = $db->quoteName('extension_id');
+                $linksTable = $db->quoteName('#__update_sites_extensions');
+
+                $query = $db->createQuery()
+                    ->delete($linksTable)
+                    ->whereIn($siteIdColumn, $siteIds)
+                    ->where($extensionIdColumn . ' = :extensionId')
+                    ->bind(':extensionId', $extensionId, ParameterType::INTEGER);
+                $db->setQuery($query)->execute();
+
+                $linkedSites = $db->createQuery()->select($siteIdColumn)->from($linksTable);
+                $unlinkedSite = $siteIdColumn . ' NOT IN (' . $linkedSites . ')';
+
+                $query = $db->createQuery()
+                    ->delete($db->quoteName('#__updates'))
+                    ->whereIn($siteIdColumn, $siteIds)
+                    ->where('(' . $extensionIdColumn . ' = :extensionId OR ' . $unlinkedSite . ')')
+                    ->bind(':extensionId', $extensionId, ParameterType::INTEGER);
+                $db->setQuery($query)->execute();
+
+                $query = $db->createQuery()
+                    ->delete($db->quoteName('#__update_sites'))
+                    ->whereIn($siteIdColumn, $siteIds)
+                    ->where($unlinkedSite);
+                $db->setQuery($query)->execute();
+            }
 
 			/**
 			 * Method to check compatible.
