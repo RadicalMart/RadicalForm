@@ -25,6 +25,7 @@ use Joomla\DI\ServiceProviderInterface;
 use Joomla\Filesystem\File;
 use Joomla\Filesystem\Folder;
 use Joomla\Filesystem\Path;
+use Joomla\Plugin\System\RadicalForm\Helper\UploadState;
 
 return new class () implements ServiceProviderInterface {
 	public function register(Container $container)
@@ -54,6 +55,8 @@ return new class () implements ServiceProviderInterface {
             ];
 
             private bool $repairingInstallation = false;
+            private string $uploadStoragePath = '';
+            private const LEGACY_UPLOAD_HEADER = "<?php http_response_code(404); exit; ?>\n";
 
 			/**
 			 * Minimum Joomla version required to install the extension.
@@ -192,6 +195,20 @@ return new class () implements ServiceProviderInterface {
 
                 if ($type === 'update' || ($type === 'install' && $this->repairingInstallation))
                 {
+                    if ($this->uploadStoragePath !== '')
+                    {
+                        try
+                        {
+                            require_once $installer->getPath('extension_root') . '/src/Helper/UploadState.php';
+                            $this->migrateUploadState();
+                        }
+                        catch (Throwable)
+                        {
+                            $adapter->loadLanguage($installer->getPath('source'));
+                            Factory::getApplication()->enqueueMessage(Text::_('PLG_RADICALFORM_UPLOAD_STATE_MIGRATION_FAILED'), 'warning');
+                        }
+                    }
+
                     try
                     {
                         $this->migrateUpdateSites($adapter);
@@ -211,6 +228,58 @@ return new class () implements ServiceProviderInterface {
 
 				return true;
 			}
+
+            private function migrateUploadState(): void
+            {
+                $storage = UploadState::open($this->uploadStoragePath, $this->db);
+                if ($storage === null)
+                {
+                    throw new RuntimeException('Invalid RadicalForm upload directory.');
+                }
+
+                // Avoid creating a lock on sites that have never used file uploads.
+                if (!is_file($storage->maintenancePath(UploadState::LEGACY_FILE))
+                    && !is_file($storage->maintenancePath(UploadState::LEGACY_TEMP_FILE)))
+                {
+                    return;
+                }
+
+                $storage->withLock(function () use ($storage): void
+                {
+                    $legacy = $storage->maintenancePath(UploadState::LEGACY_FILE);
+                    if (is_file($legacy))
+                    {
+                        // Read the previous format as data only, within the old 64 KiB limit.
+                        $raw = @file_get_contents($legacy, false, null, 0, 65537);
+                        if ($raw === false || strlen($raw) > 65536 || !str_starts_with($raw, self::LEGACY_UPLOAD_HEADER))
+                        {
+                            throw new RuntimeException('Unrecognised legacy RadicalForm upload state.');
+                        }
+
+                        $state = json_decode(substr($raw, strlen(self::LEGACY_UPLOAD_HEADER)), true, 512, JSON_THROW_ON_ERROR);
+                        if (!is_array($state))
+                        {
+                            throw new RuntimeException('Invalid legacy RadicalForm upload state.');
+                        }
+                        $storage->import($state);
+                        if (!@unlink($legacy))
+                        {
+                            throw new RuntimeException('Cannot remove the legacy RadicalForm upload state.');
+                        }
+                    }
+
+                    $temporary = $storage->maintenancePath(UploadState::LEGACY_TEMP_FILE);
+                    if (is_file($temporary))
+                    {
+                        // An interrupted write may have stopped before completing the header.
+                        $prefix = @file_get_contents($temporary, false, null, 0, strlen(self::LEGACY_UPLOAD_HEADER));
+                        if ($prefix === false || !str_starts_with(self::LEGACY_UPLOAD_HEADER, $prefix) || !@unlink($temporary))
+                        {
+                            throw new RuntimeException('Cannot remove the temporary legacy RadicalForm upload state.');
+                        }
+                    }
+                });
+            }
 
             private function findExtensionId(InstallerAdapter $adapter, bool $lock = false): int
             {
@@ -593,6 +662,8 @@ return new class () implements ServiceProviderInterface {
 				}
 
 				$params = json_decode($params, true);
+
+                $this->uploadStoragePath = (string) ($params['uploadstorage'] ?? '');
 
 				// set the directory to safe place
 				if (!isset($params['uploadstorage']))

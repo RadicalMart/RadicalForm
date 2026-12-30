@@ -1723,7 +1723,10 @@ class RadicalForm extends CMSPlugin implements SubscriberInterface
 
     private function getUploadStorage(): ?UploadStorage
     {
-        return UploadStorage::open((string) $this->params->get('uploadstorage', ''));
+        return UploadStorage::open(
+            (string) $this->params->get('uploadstorage', ''),
+            $this->getDatabase()
+        );
     }
 
     private function beginExternalUploadMutation(UploadStorage $storage, string $group): ?\Closure

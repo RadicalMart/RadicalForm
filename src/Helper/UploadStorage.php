@@ -2,48 +2,34 @@
 
 namespace Joomla\Plugin\System\RadicalForm\Helper;
 
+use Joomla\Database\DatabaseInterface;
 use Joomla\Filesystem\Exception\FilesystemException;
 use Joomla\Filesystem\File;
-use Joomla\Filesystem\Path;
 
 \defined('_JEXEC') or die;
 
 final class UploadStorage
 {
-    public const GROUP_PATTERN = '(?:[1-9][0-9]{0,18}|v2-[a-f0-9]{64})';
+    public const GROUP_PATTERN = UploadState::GROUP_PATTERN;
 
-    private const LOCK_FILE = '.radicalform-upload.lock';
-    private const MUTATION_LOCK_FILE = '.radicalform-upload-mutation.lock';
-    private const MUTATION_LOCK_PREFIX = '.radicalform-upload-mutation-';
-    private const RECOUNT_FILE = '.radicalform-upload-recount';
-    private const STATE_FILE = '.radicalform-upload-state.php';
-    private const TEMP_STATE_FILE = '.radicalform-upload-state.tmp.php';
-    private const TEMP_UPLOAD_FILE = '.radicalform-upload-in-progress';
-    private const STATE_HEADER = "<?php http_response_code(404); exit; ?>\n";
-    private const MAX_STATE_BYTES = 65536;
-    private const MAX_TRACKED_MUTATIONS = 128;
     private const MAINTENANCE_INTERVAL = 900;
-    private const UPLOADS_PER_CLIENT_PER_MINUTE = 60;
-    private const UPLOADS_PER_STORAGE_PER_MINUTE = 300;
     private const MAX_FILES = 10000;
     private const MAX_DIRECTORIES = 20000;
     private const FREE_SPACE_RESERVE = 16777216;
-    private const EMPTY_USAGE = ['bytes' => 0, 'files' => 0, 'directories' => 0];
 
-    private string $root;
+    private readonly string $root;
     private ?array $usage = null;
 
-    private function __construct(string $root)
+    private function __construct(private readonly UploadState $state)
     {
-        $this->root = $root;
+        $this->root = $state->root;
     }
 
-    public static function open(string $path): ?self
+    public static function open(string $path, DatabaseInterface $db): ?self
     {
-        $root = $path !== '' && !str_contains($path, "\0") ? realpath($path) : false;
+        $state = UploadState::open($path, $db);
 
-        // Joomla's filesystem methods must not rewrite the canonical storage path.
-        return $root !== false && is_dir($root) && Path::clean($root) === $root ? new self($root) : null;
+        return $state !== null ? new self($state) : null;
     }
 
     public static function isSegment(string $name): bool
@@ -123,15 +109,15 @@ final class UploadStorage
 
     public function admitUpload(string $client, int $fileCount): bool
     {
-        if ($fileCount < 1 || $fileCount > self::UPLOADS_PER_CLIENT_PER_MINUTE)
+        if ($fileCount < 1 || $fileCount > UploadState::UPLOADS_PER_CLIENT_PER_MINUTE)
         {
             return false;
         }
 
-        return $this->withLock(function () use ($client, $fileCount): bool
+        return $this->state->withLock(function () use ($client, $fileCount): bool
         {
             $now = time();
-            $state = $this->readState();
+            $state = $this->state->read();
             $minute = intdiv($now, 60);
             if ($state['minute'] !== $minute)
             {
@@ -142,7 +128,7 @@ final class UploadStorage
 
             $clientAttempts = ($state['clients'][$client] ?? 0) + $fileCount;
             $attempts = $state['attempts'] + $fileCount;
-            if ($attempts > self::UPLOADS_PER_STORAGE_PER_MINUTE || $clientAttempts > self::UPLOADS_PER_CLIENT_PER_MINUTE)
+            if ($attempts > UploadState::UPLOADS_PER_STORAGE_PER_MINUTE || $clientAttempts > UploadState::UPLOADS_PER_CLIENT_PER_MINUTE)
             {
                 return false;
             }
@@ -150,7 +136,7 @@ final class UploadStorage
             $state['attempts'] = $attempts;
             $state['clients'][$client] = $clientAttempts;
 
-            $this->writeState($state);
+            $this->state->write($state);
 
             return true;
         });
@@ -159,10 +145,10 @@ final class UploadStorage
     /** Publish validated files with exclusive access to quota accounting. */
     public function uploadBatch(string $group, int $retentionSeconds, callable $upload): array
     {
-        return $this->withLock(function () use ($group, $retentionSeconds, $upload): array
+        return $this->state->withLock(function () use ($group, $retentionSeconds, $upload): array
         {
             $now = time();
-            $state = $this->readState();
+            $state = $this->state->read();
             $this->recoverUntrackedMutations($state);
             $this->settleCompletedMutations($state);
             if (isset($state['mutations'][$group]))
@@ -173,14 +159,14 @@ final class UploadStorage
 
             if ($usage === null || $state['checked'] > $now || $now - $state['checked'] >= self::MAINTENANCE_INTERVAL)
             {
-                $temporaryUpload = $this->maintenancePath(self::TEMP_UPLOAD_FILE);
+                $temporaryUpload = $this->state->maintenancePath(UploadState::TEMP_UPLOAD_FILE);
                 if (is_file($temporaryUpload) && !@unlink($temporaryUpload))
                 {
                     throw new \RuntimeException('Cannot remove an interrupted RadicalForm upload.');
                 }
                 $this->cleanExpired($now - $retentionSeconds, $state['mutations']);
                 $state['checked'] = $now;
-                $usage = self::EMPTY_USAGE;
+                $usage = UploadState::EMPTY_USAGE;
                 $this->measureDirectory($this->root, $usage, $state['mutations']);
             }
 
@@ -191,7 +177,7 @@ final class UploadStorage
                 $result = $upload();
                 $state['usage'] = $this->usage;
                 $this->applyGroupOperation($state, $group, $usage);
-                $this->writeState($state);
+                $this->state->write($state);
 
                 return $result;
             }
@@ -216,20 +202,20 @@ final class UploadStorage
         }
 
         $lockName = $this->groupMutationLock($group);
-        $handle = $this->acquireLock($lockName, LOCK_SH);
+        $handle = $this->state->acquireLock($lockName, LOCK_SH);
         try
         {
-            $this->withLock(function () use ($group): void
+            $this->state->withLock(function () use ($group): void
             {
-                $state = $this->readState();
+                $state = $this->state->read();
                 if (!isset($state['mutations'][$group]))
                 {
-                    if (count($state['mutations']) >= self::MAX_TRACKED_MUTATIONS)
+                    if (count($state['mutations']) >= UploadState::MAX_TRACKED_MUTATIONS)
                     {
                         throw new \RuntimeException('Too many concurrent RadicalForm upload writers.');
                     }
                     $state['mutations'][$group] = $this->measureGroup($group);
-                    $this->writeState($state);
+                    $this->state->write($state);
                 }
             });
         }
@@ -243,15 +229,15 @@ final class UploadStorage
         {
             try
             {
-                $this->withLock(function () use ($handle, $group, $lockName): void
+                $this->state->withLock(function () use ($handle, $group, $lockName): void
                 {
-                    $state = $this->readState();
+                    $state = $this->state->read();
                     fclose($handle);
                     if (isset($state['mutations'][$group]) && !$this->hasActiveMutations($lockName))
                     {
                         $this->refreshGroupUsage($state, $group);
                         unset($state['mutations'][$group]);
-                        $this->writeState($state);
+                        $this->state->write($state);
                     }
                 });
             }
@@ -268,10 +254,10 @@ final class UploadStorage
     /** Arrange a fresh count after a callback that cannot register its group. */
     public function beginUntrackedMutation(): \Closure
     {
-        $handle = $this->acquireLock(self::MUTATION_LOCK_FILE, LOCK_SH);
+        $handle = $this->state->acquireLock(UploadState::MUTATION_LOCK_FILE, LOCK_SH);
         try
         {
-            if (!@touch($this->maintenancePath(self::RECOUNT_FILE)))
+            if (!@touch($this->state->maintenancePath(UploadState::RECOUNT_FILE)))
             {
                 throw new \RuntimeException('Cannot mark the RadicalForm quota for reconciliation.');
             }
@@ -289,13 +275,13 @@ final class UploadStorage
 
     private function recoverUntrackedMutations(array &$state): void
     {
-        $path = $this->maintenancePath(self::RECOUNT_FILE);
+        $path = $this->state->maintenancePath(UploadState::RECOUNT_FILE);
         if (!is_file($path))
         {
             return;
         }
 
-        $lock = $this->openLockFile(self::MUTATION_LOCK_FILE);
+        $lock = $this->state->openLockFile(UploadState::MUTATION_LOCK_FILE);
         try
         {
             if (!flock($lock, LOCK_EX | LOCK_NB))
@@ -305,7 +291,7 @@ final class UploadStorage
 
             // Commit the invalidation before removing the marker, including after a crash.
             $state['usage'] = null;
-            $this->writeState($state);
+            $this->state->write($state);
             if (!@unlink($path))
             {
                 throw new \RuntimeException('Cannot clear the RadicalForm quota reconciliation marker.');
@@ -320,7 +306,7 @@ final class UploadStorage
     private function checkRecountRequired(): void
     {
         // A callback may have started while a slow sweep held the quota lock.
-        if (is_file($this->maintenancePath(self::RECOUNT_FILE)))
+        if (is_file($this->state->maintenancePath(UploadState::RECOUNT_FILE)))
         {
             throw new \RuntimeException('RadicalForm upload changes require a fresh count.');
         }
@@ -330,7 +316,7 @@ final class UploadStorage
     {
         $usage = $state['usage'];
         $state['usage'] = null;
-        $this->writeState($state);
+        $this->state->write($state);
 
         return $usage;
     }
@@ -456,7 +442,7 @@ final class UploadStorage
             }
 
             // Finish Joomla's move and permission checks before replacing an existing file.
-            $temporary = $this->maintenancePath(self::TEMP_UPLOAD_FILE);
+            $temporary = $this->state->maintenancePath(UploadState::TEMP_UPLOAD_FILE);
             if (!File::upload($source, $temporary) || !@rename($temporary, $destination))
             {
                 return false;
@@ -488,7 +474,7 @@ final class UploadStorage
 
     public function delete(string $group, string $field, string $name): bool
     {
-        return $this->withLock(function () use ($group, $field, $name): bool
+        return $this->state->withLock(function () use ($group, $field, $name): bool
         {
             $groupName = 'rf-' . $group;
             $groupDirectory = $this->directory([$groupName]);
@@ -499,7 +485,7 @@ final class UploadStorage
                 return true;
             }
 
-            $state = $this->readState();
+            $state = $this->state->read();
             $this->recoverUntrackedMutations($state);
             $this->settleCompletedMutations($state);
             if (isset($state['mutations'][$group]))
@@ -523,7 +509,7 @@ final class UploadStorage
                     $this->applyGroupOperation($state, $group, $usage);
                 }
 
-                $this->writeState($state);
+                $this->state->write($state);
             }
 
             return $removed;
@@ -544,66 +530,15 @@ final class UploadStorage
         return $removed;
     }
 
-    private function withLock(callable $operation): mixed
-    {
-        $handle = $this->acquireLock();
-        try
-        {
-            return $operation();
-        }
-        finally
-        {
-            fclose($handle);
-        }
-    }
-
-    /** @return resource */
-    private function acquireLock(string $name = self::LOCK_FILE, int $mode = LOCK_EX)
-    {
-        $handle = $this->openLockFile($name);
-        try
-        {
-            $deadline = hrtime(true) + 1_000_000_000;
-            while (!flock($handle, $mode | LOCK_NB, $wouldBlock))
-            {
-                if (!$wouldBlock || hrtime(true) >= $deadline)
-                {
-                    throw new \RuntimeException('RadicalForm upload storage is busy.');
-                }
-                usleep(20_000);
-            }
-
-            return $handle;
-        }
-        catch (\Throwable $error)
-        {
-            fclose($handle);
-            throw $error;
-        }
-    }
-
-    /** @return resource */
-    private function openLockFile(string $name)
-    {
-        $path = $this->maintenancePath($name);
-        $handle = @fopen($path, 'c+b');
-        if ($handle === false)
-        {
-            throw new \RuntimeException('Cannot open the RadicalForm upload lock.');
-        }
-
-        return $handle;
-    }
-
     private function groupMutationLock(string $group): string
     {
         // Share a fixed set of locks so form submissions never leave a lock file per group.
-        return self::MUTATION_LOCK_PREFIX . substr(hash('sha256', $group), 0, 2) . '.lock';
+        return UploadState::MUTATION_LOCK_PREFIX . substr(hash('sha256', $group), 0, 2) . '.lock';
     }
 
     private function hasActiveMutations(string $name): bool
     {
-        $handle = $this->openLockFile($name);
+        $handle = $this->state->openLockFile($name);
         try
         {
             if (flock($handle, LOCK_EX | LOCK_NB, $wouldBlock))
@@ -624,119 +559,6 @@ final class UploadStorage
         }
     }
 
-    private function readState(): array
-    {
-        $path = $this->maintenancePath(self::STATE_FILE);
-        $raw = is_file($path) ? @file_get_contents($path, false, null, 0, self::MAX_STATE_BYTES + 1) : false;
-        $state = $raw !== false && strlen($raw) <= self::MAX_STATE_BYTES && str_starts_with($raw, self::STATE_HEADER)
-            ? json_decode(substr($raw, strlen(self::STATE_HEADER)), true)
-            : null;
-        if (!is_array($state) || !is_int($state['checked'] ?? null) || !is_int($state['minute'] ?? null)
-            || !is_int($state['attempts'] ?? null) || $state['attempts'] < 0
-            || !is_array($state['clients'] ?? null))
-        {
-            return ['checked' => 0, 'usage' => null, 'minute' => 0, 'attempts' => 0, 'clients' => [], 'mutations' => []];
-        }
-
-        $attempts = 0;
-        foreach ($state['clients'] as $client => $count)
-        {
-            if (!is_string($client) || strlen($client) !== 64 || !ctype_xdigit($client) || !is_int($count)
-                || $count < 1 || $count > self::UPLOADS_PER_CLIENT_PER_MINUTE)
-            {
-                $attempts = -1;
-                break;
-            }
-            $attempts += $count;
-        }
-
-        if ($attempts !== $state['attempts'] || $attempts > self::UPLOADS_PER_STORAGE_PER_MINUTE)
-        {
-            $state['minute'] = 0;
-            $state['attempts'] = 0;
-            $state['clients'] = [];
-        }
-
-        $mutations = $state['mutations'] ?? [];
-        $state['mutations'] = [];
-        if (array_key_exists('mutation', $state))
-        {
-            // The previous format did not save which group was changed.
-            unset($state['mutation']);
-            $state['usage'] = null;
-        }
-        if (is_array($mutations) && count($mutations) <= self::MAX_TRACKED_MUTATIONS)
-        {
-            foreach ($mutations as $group => $baseline)
-            {
-                if (preg_match('/\A' . self::GROUP_PATTERN . '\z/', (string) $group) && $this->validUsage($baseline))
-                {
-                    $state['mutations'][$group] = $baseline;
-                }
-            }
-        }
-        $state['usage'] = $state['mutations'] === $mutations && $this->validUsage($state['usage'] ?? null) ? $state['usage'] : null;
-
-        return $state;
-    }
-
-    private function validUsage(mixed $usage): bool
-    {
-        return is_array($usage) && count($usage) === count(self::EMPTY_USAGE)
-            && is_int($usage['bytes'] ?? null) && $usage['bytes'] >= 0
-            && is_int($usage['files'] ?? null) && $usage['files'] >= 0
-            && is_int($usage['directories'] ?? null) && $usage['directories'] >= 0;
-    }
-
-    private function writeState(array $state): void
-    {
-        $payload = self::STATE_HEADER . json_encode($state, JSON_THROW_ON_ERROR);
-        if (strlen($payload) > self::MAX_STATE_BYTES)
-        {
-            throw new \RuntimeException('RadicalForm upload state exceeds its size limit.');
-        }
-
-        $path = $this->maintenancePath(self::STATE_FILE);
-        $temporary = $this->maintenancePath(self::TEMP_STATE_FILE);
-        if (is_file($temporary) && !@unlink($temporary))
-        {
-            throw new \RuntimeException('Cannot save the RadicalForm upload state.');
-        }
-
-        $handle = @fopen($temporary, 'xb');
-        if ($handle === false)
-        {
-            throw new \RuntimeException('Cannot create the RadicalForm upload state.');
-        }
-
-        try
-        {
-            @chmod($temporary, 0600);
-            $written = @fwrite($handle, $payload) === strlen($payload) && @fflush($handle);
-        }
-        finally
-        {
-            fclose($handle);
-        }
-
-        if (!$written || !@rename($temporary, $path))
-        {
-            throw new \RuntimeException('Cannot save the RadicalForm upload state.');
-        }
-    }
-
-    private function maintenancePath(string $name): string
-    {
-        $path = $this->join($this->root, $name);
-        clearstatcache(true, $path);
-        if (is_link($path) || (file_exists($path) && !is_file($path)))
-        {
-            throw new \RuntimeException('Invalid RadicalForm upload state path.');
-        }
-
-        return $path;
-    }
-
     private function measureDirectory(string $directory, array &$usage, array $mutations = []): void
     {
         foreach ($mutations as $baseline)
@@ -750,7 +572,7 @@ final class UploadStorage
         foreach (new \FilesystemIterator($directory, \FilesystemIterator::SKIP_DOTS) as $entry)
         {
             $name = $entry->getFilename();
-            if ($entry->isLink() || ($directory === $this->root && ($this->isMaintenanceEntry($name)
+            if ($entry->isLink() || ($directory === $this->root && (UploadState::isMaintenanceEntry($name)
                 || (str_starts_with($name, 'rf-') && isset($mutations[substr($name, 3)])))))
             {
                 continue;
@@ -775,18 +597,10 @@ final class UploadStorage
         }
     }
 
-    private function isMaintenanceEntry(string $name): bool
-    {
-        return in_array($name, [self::LOCK_FILE, self::MUTATION_LOCK_FILE, self::RECOUNT_FILE,
-            self::STATE_FILE, self::TEMP_STATE_FILE, self::TEMP_UPLOAD_FILE], true)
-            || (str_starts_with($name, self::MUTATION_LOCK_PREFIX)
-                && preg_match('/\A[0-9a-f]{2}\.lock\z/', substr($name, strlen(self::MUTATION_LOCK_PREFIX))) === 1);
-    }
-
     private function measureGroup(string $group): array
     {
         clearstatcache(true);
-        $usage = self::EMPTY_USAGE;
+        $usage = UploadState::EMPTY_USAGE;
         $path = $this->resolveChild($this->root, $this->join($this->root, 'rf-' . $group));
         if ($path !== null && is_dir($path))
         {
@@ -816,7 +630,7 @@ final class UploadStorage
 
     private function cleanExpired(int $cutoff, array $mutations): void
     {
-        $lock = $this->openLockFile(self::MUTATION_LOCK_FILE);
+        $lock = $this->state->openLockFile(UploadState::MUTATION_LOCK_FILE);
         try
         {
             foreach (@scandir($this->root) ?: [] as $name)
